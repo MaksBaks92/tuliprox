@@ -1,0 +1,1212 @@
+diff --git a/backend/app/src/api/api_utils/auth.rs b/backend/app/src/api/api_utils/auth.rs
+index e791e117..ba1af372 100644
+--- a/backend/app/src/api/api_utils/auth.rs
++++ b/backend/app/src/api/api_utils/auth.rs
+@@ -74,6 +74,7 @@ pub fn create_api_proxy_user(app_state: &Arc<AppState>) -> ProxyUserCredentials
+         status: None,
+         output_clusters: shared::model::ClusterFlags::all(),
+         ui_enabled: false,
++        hide_adult: false,
+         comment: None,
+         priority: 0,
+         soft_connections: 0,
+diff --git a/backend/app/src/api/api_utils/tests/support.rs b/backend/app/src/api/api_utils/tests/support.rs
+index 6b9e1a84..fa395964 100644
+--- a/backend/app/src/api/api_utils/tests/support.rs
++++ b/backend/app/src/api/api_utils/tests/support.rs
+@@ -708,6 +708,7 @@ pub(in crate::api::api_utils::tests) fn user_with_network_access(
+         status: None,
+         output_clusters: ClusterFlags::all(),
+         ui_enabled: true,
++        hide_adult: false,
+         comment: None,
+         priority: 0,
+         soft_connections: 0,
+diff --git a/backend/app/src/api/endpoints/hdhomerun_api.rs b/backend/app/src/api/endpoints/hdhomerun_api.rs
+index 58ab3260..389291ec 100644
+--- a/backend/app/src/api/endpoints/hdhomerun_api.rs
++++ b/backend/app/src/api/endpoints/hdhomerun_api.rs
+@@ -313,7 +313,8 @@ async fn lineup_status(
+                             let cred = Arc::clone(&cred);
+                             async move {
+                                 let item = res.ok()?;
+-                                cred.allows_item_type(item.item_type).then_some(item)
++                                (cred.allows_item_type(item.item_type) && cred.allows_group(item.group.as_ref()))
++                                    .then_some(item)
+                             }
+                         })
+                         .count()
+diff --git a/backend/app/src/api/endpoints/hls_api/owner_token.rs b/backend/app/src/api/endpoints/hls_api/owner_token.rs
+index 58010643..970a9c76 100644
+--- a/backend/app/src/api/endpoints/hls_api/owner_token.rs
++++ b/backend/app/src/api/endpoints/hls_api/owner_token.rs
+@@ -189,7 +189,8 @@ pub(in crate::api) fn user_allows_playlist_filter(
+     user: &ProxyUserCredentials,
+     item: &shared::model::PlaylistItem,
+ ) -> bool {
+-    user.t_filter.is_none() || user.allows_content(item)
++    (user.t_filter.is_none() || user.allows_content(item))
++        && user.allows_playlist_item(item.header.group.as_ref(), item.header.additional_properties.as_ref())
+ }
+ 
+ /// Checks that a sealed session token belongs to the requesting user, `virtual_id` and user agent.
+diff --git a/backend/app/src/api/endpoints/m3u_api.rs b/backend/app/src/api/endpoints/m3u_api.rs
+index b4b34006..c5828554 100644
+--- a/backend/app/src/api/endpoints/m3u_api.rs
++++ b/backend/app/src/api/endpoints/m3u_api.rs
+@@ -1008,8 +1008,8 @@ fn resolve_loaded_m3u_catchup(
+     Ok((catchup_item, resolved.discriminator))
+ }
+ 
+-fn resolved_m3u_item_is_allowed(user: &ProxyUserCredentials, item_type: PlaylistItemType) -> bool {
+-    user.allows_item_type(item_type)
++fn resolved_m3u_item_is_allowed(user: &ProxyUserCredentials, item_type: PlaylistItemType, group: &str) -> bool {
++    user.allows_item_type(item_type) && user.allows_group(group)
+ }
+ 
+ async fn resolve_m3u_stream_item_and_target(
+@@ -1431,7 +1431,7 @@ async fn m3u_api_catchup(
+                     continue;
+                 }
+             };
+-        if !resolved_m3u_item_is_allowed(user.as_ref(), resolved_pli.item_type) {
++        if !resolved_m3u_item_is_allowed(user.as_ref(), resolved_pli.item_type, resolved_pli.group.as_ref()) {
+             return axum::http::StatusCode::FORBIDDEN.into_response();
+         }
+ 
+@@ -1747,7 +1747,7 @@ mod tests {
+         let mut user = ProxyUserCredentials::default();
+         user.output_clusters = ClusterFlags::Live;
+ 
+-        assert!(!resolved_m3u_item_is_allowed(&user, PlaylistItemType::Catchup));
++        assert!(!resolved_m3u_item_is_allowed(&user, PlaylistItemType::Catchup, "News"));
+     }
+ 
+     #[test]
+diff --git a/backend/app/src/api/endpoints/xmltv_api.rs b/backend/app/src/api/endpoints/xmltv_api.rs
+index 0ec79e94..a3d2a626 100644
+--- a/backend/app/src/api/endpoints/xmltv_api.rs
++++ b/backend/app/src/api/endpoints/xmltv_api.rs
+@@ -11,10 +11,10 @@ use crate::{
+     auth::Fingerprint,
+     model::{xtream_mapping_option_from_target_options, Config, ConfigTarget, ProxyUserCredentials, VodCatchupChannel},
+     repository::{
+-        epg_query_channel_by_storage_key, epg_query_channels_by_storage_key, get_file_path_for_db_index,
+-        get_target_storage_path, m3u_get_epg_file_path_for_target, open_playlist_reader, storage_const,
+-        xtream_get_epg_file_path_for_target, xtream_get_storage_path, PlaylistIteratorReader, VodChannelArchive,
+-        XtreamGuideMovies, XML_PREAMBLE,
++        adult_epg_id_blocklist, epg_channel_hidden_by_adult_blocklist, epg_query_channel_by_storage_key,
++        epg_query_channels_by_storage_key, get_file_path_for_db_index, get_target_storage_path,
++        m3u_get_epg_file_path_for_target, open_playlist_reader, storage_const, xtream_get_epg_file_path_for_target,
++        xtream_get_storage_path, PlaylistIteratorReader, VodChannelArchive, XtreamGuideMovies, XML_PREAMBLE,
+     },
+     utils,
+     utils::{
+@@ -39,7 +39,7 @@ use shared::{
+ };
+ use std::{
+     borrow::Cow,
+-    collections::HashMap,
++    collections::{HashMap, HashSet},
+     path::{Path, PathBuf},
+     sync::Arc,
+ };
+@@ -355,6 +355,13 @@ async fn serve_epg(
+     });
+     let generator_info = server_url.unwrap_or_default();
+ 
++    let adult_epg_ids: Option<Arc<HashSet<Arc<str>>>> = if user.hide_adult {
++        let ids = adult_epg_id_blocklist(&app_state.app_config, &app_state.playlists, target).await;
++        (!ids.is_empty()).then_some(ids)
++    } else {
++        None
++    };
++
+     let (movies, bg_lock) = match lock_xmltv_guide(app_state, output, visibility_output, epg_path, user, target).await {
+         Ok(guide) => guide,
+         Err(err) => {
+@@ -375,7 +382,12 @@ async fn serve_epg(
+     let reader = task::spawn_blocking(move || {
+         // Both sections see the same sorted EPG publication, even if a refresh is waiting to replace it.
+         let _guard = bg_lock;
+-        let visible = |id: &str| reader_movies.includes_channel(id);
++        let visible = |id: &str| {
++            reader_movies.includes_channel(id)
++                && !adult_epg_ids
++                    .as_ref()
++                    .is_some_and(|blocked| epg_channel_hidden_by_adult_blocklist(blocked, id))
++        };
+         document::read_section(&epg_path, visible, header_tx)?;
+         document::read_section(&epg_path, visible, channel_tx)
+     });
+diff --git a/backend/app/src/api/endpoints/xtream_api/mod.rs b/backend/app/src/api/endpoints/xtream_api/mod.rs
+index 6e79478a..3f83d551 100644
+--- a/backend/app/src/api/endpoints/xtream_api/mod.rs
++++ b/backend/app/src/api/endpoints/xtream_api/mod.rs
+@@ -559,7 +559,9 @@ async fn xtream_player_api_stream_with_query(
+             } else {
+                 HlsEntryOutputScope::ItemType(pli.item_type)
+             };
+-        let output_allowed = content_allowed && user_allows_entry_output(&user, output_scope);
++        let output_allowed = content_allowed
++            && user_allows_entry_output(&user, output_scope)
++            && user.allows_playlist_item(pli.group.as_ref(), pli.additional_properties.as_ref());
+         if !output_allowed {
+             if is_last {
+                 if is_hls_manifest_request {
+@@ -1625,6 +1627,7 @@ async fn xtream_player_api_resource(
+ 
+     if !user.allows_item_type(pli.item_type)
+         || !(user.t_filter.is_none() || user.allows_content(&shared::model::PlaylistItem::from(&pli)))
++        || !user.allows_playlist_item(pli.group.as_ref(), pli.additional_properties.as_ref())
+     {
+         return axum::http::StatusCode::NOT_FOUND.into_response();
+     }
+@@ -1868,7 +1871,9 @@ pub async fn xtream_get_stream_info_response(
+     };
+ 
+     // Content filter: hidden items expose no metadata either
+-    if !(user.t_filter.is_none() || user.allows_content(&shared::model::PlaylistItem::from(&pli))) {
++    if !(user.t_filter.is_none() || user.allows_content(&shared::model::PlaylistItem::from(&pli)))
++        || !user.allows_playlist_item(pli.group.as_ref(), pli.additional_properties.as_ref())
++    {
+         return empty_stream_info_response(cluster);
+     }
+ 
+@@ -1987,7 +1992,9 @@ async fn xtream_get_short_epg(
+             xtream_get_item_for_stream_id(virtual_id, &app_state.app_config, &app_state.playlists, target, None).await
+         {
+             // Content filter: hidden items expose no EPG either
+-            if !(user.t_filter.is_none() || user.allows_content(&shared::model::PlaylistItem::from(&pli))) {
++            if !(user.t_filter.is_none() || user.allows_content(&shared::model::PlaylistItem::from(&pli)))
++                || !user.allows_playlist_item(pli.group.as_ref(), pli.additional_properties.as_ref())
++            {
+                 return axum::Json(json!(ShortEpgResultDto::default())).into_response();
+             }
+             if let Some(response) =
+@@ -2115,6 +2122,10 @@ async fn xtream_player_api_handle_content_action(
+                                         .is_none_or(|filter| filter.allows(&category.category_name))
+                             });
+                         }
++                        if user.hide_adult {
++                            categories
++                                .retain(|category| !ProxyUserCredentials::is_adult_group(&category.category_name));
++                        }
+                         if check_streams && !categories.is_empty() {
+                             let ids = categories
+                                 .iter()
+diff --git a/backend/core/src/model/config/api_user.rs b/backend/core/src/model/config/api_user.rs
+index c384c4b3..d17f611d 100644
+--- a/backend/core/src/model/config/api_user.rs
++++ b/backend/core/src/model/config/api_user.rs
+@@ -209,6 +209,7 @@ pub struct ProxyUserCredentials {
+     pub status: Option<ProxyUserStatus>,
+     pub output_clusters: ClusterFlags,
+     pub ui_enabled: bool,
++    pub hide_adult: bool,
+     pub comment: Option<String>,
+     pub priority: i8,
+     pub soft_connections: u16,
+@@ -256,6 +257,7 @@ impl From<&ProxyUserCredentialsDto> for ProxyUserCredentials {
+             status: dto.status,
+             output_clusters: dto.output_clusters.unwrap_or_else(ClusterFlags::all),
+             ui_enabled: dto.ui_enabled,
++            hide_adult: dto.hide_adult,
+             comment: dto.comment.clone(),
+             priority: dto.priority,
+             soft_connections: dto.soft_connections,
+@@ -298,6 +300,7 @@ impl From<&ProxyUserCredentials> for ProxyUserCredentialsDto {
+             status: instance.status,
+             output_clusters: instance.raw_output_clusters.filter(|flags| !flags.is_all()),
+             ui_enabled: instance.ui_enabled,
++            hide_adult: instance.hide_adult,
+             comment: instance.comment.clone(),
+             priority: instance.priority,
+             soft_connections: instance.raw_soft_connections,
+@@ -527,6 +530,46 @@ impl ProxyUserCredentials {
+     pub fn allows_item_type(&self, item_type: shared::model::PlaylistItemType) -> bool {
+         self.output_clusters.has_cluster(item_type)
+     }
++
++    /// True when the group/category name looks like Adult / 18+ / XXX content.
++    ///
++    /// Matching is case-insensitive on the group name (BitTV-style
++    /// `18+ (Adult)`, `18+ (для взрослых)`, `XXX`, …). Title-only channels in
++    /// non-adult groups are not filtered.
++    pub fn is_adult_group(group: &str) -> bool {
++        let lower = group.to_lowercase();
++        lower.contains("18+")
++            || lower.contains("xxx")
++            || lower.contains("adult")
++            || lower.contains("для взрослых")
++            || lower.contains("porn")
++            || lower.contains("erotic")
++            || lower.contains("nsfw")
++    }
++
++    /// Whether this user may see playlist items / categories from `group`.
++    #[inline]
++    pub fn allows_group(&self, group: &str) -> bool { !self.hide_adult || !Self::is_adult_group(group) }
++
++    /// Whether this user may see an Xtream/M3U item (group name + optional `is_adult` props).
++    #[inline]
++    pub fn allows_playlist_item(&self, group: &str, props: Option<&shared::model::StreamProperties>) -> bool {
++        if !self.hide_adult {
++            return true;
++        }
++        if Self::is_adult_group(group) {
++            return false;
++        }
++        !Self::stream_props_marked_adult(props)
++    }
++
++    pub fn stream_props_marked_adult(props: Option<&shared::model::StreamProperties>) -> bool {
++        match props {
++            Some(shared::model::StreamProperties::Live(live)) => live.is_adult != 0,
++            Some(shared::model::StreamProperties::Video(video)) => video.is_adult != 0,
++            _ => false,
++        }
++    }
+ }
+ 
+ impl Drop for ProxyUserCredentials {
+@@ -1099,4 +1142,40 @@ mod tests {
+         user.resolve_plan(&plans);
+         assert!(!user.player_features.private_recordings, "user false overrides an unset plan");
+     }
++
++    #[test]
++    fn adult_group_matcher_covers_bittv_style_names() {
++        assert!(ProxyUserCredentials::is_adult_group("18+ (Adult)"));
++        assert!(ProxyUserCredentials::is_adult_group("18+ (для взрослых)"));
++        assert!(ProxyUserCredentials::is_adult_group("XXX"));
++        assert!(ProxyUserCredentials::is_adult_group("Adult Movies"));
++        assert!(!ProxyUserCredentials::is_adult_group("Общие"));
++        assert!(!ProxyUserCredentials::is_adult_group("News"));
++    }
++
++    #[test]
++    fn allows_group_respects_hide_adult_flag() {
++        let mut user = ProxyUserCredentials::default();
++        assert!(user.allows_group("18+ (Adult)"));
++        user.hide_adult = true;
++        assert!(!user.allows_group("18+ (Adult)"));
++        assert!(user.allows_group("Sports"));
++    }
++
++    #[test]
++    fn allows_playlist_item_honors_xtream_is_adult_flag() {
++        use shared::model::{LiveStreamProperties, StreamProperties};
++
++        let mut user = ProxyUserCredentials::default();
++        user.hide_adult = true;
++        let adult = StreamProperties::Live(Box::new(LiveStreamProperties {
++            is_adult: 1,
++            ..LiveStreamProperties::default()
++        }));
++        let clean = StreamProperties::Live(Box::new(LiveStreamProperties::default()));
++        assert!(!user.allows_playlist_item("News", Some(&adult)));
++        assert!(user.allows_playlist_item("News", Some(&clean)));
++        assert!(user.allows_playlist_item("News", None));
++        assert!(!user.allows_playlist_item("XXX", Some(&clean)));
++    }
+ }
+diff --git a/backend/repository/src/adult_epg_ids.rs b/backend/repository/src/adult_epg_ids.rs
+new file mode 100644
+index 00000000..a3206a0e
+--- /dev/null
++++ b/backend/repository/src/adult_epg_ids.rs
+@@ -0,0 +1,360 @@
++//! Cached adult EPG-id blocklist for Hide Adult XMLTV filtering.
++//!
++//! Goal: keep `/xmltv.php` cheap when `hide_adult` is on.
++//! - Blocklist (adult ids only) is much smaller than an allowlist of every visible channel.
++//! - Shared across all hide-adult users of the same target.
++//! - Invalidated by playlist DB mtime/size fingerprint (rebuild after target update).
++//! - Prefer in-memory playlist cache when present; otherwise one disk scan, then reuse.
++
++use crate::{
++    get_target_storage_path, m3u_get_file_path_for_db, playlist_mem_cache::PlaylistStorageState,
++    xtream_get_file_path, xtream_get_storage_path, BPlusTreeQuery,
++};
++use log::debug;
++use parking_lot::RwLock;
++use shared::model::{M3uPlaylistItem, StreamProperties, XtreamCluster, XtreamPlaylistItem};
++use std::{
++    collections::{HashMap, HashSet},
++    fs,
++    hash::{BuildHasher, Hash, Hasher},
++    path::{Path, PathBuf},
++    sync::{Arc, LazyLock},
++};
++use tokio::task;
++use tuliprox_core::model::{AppConfig, Config, ConfigTarget, ProxyUserCredentials};
++use tuliprox_core::utils::{fold_epg_id_arc, with_folded_epg_id};
++
++#[derive(Clone)]
++struct AdultEpgIdCacheEntry {
++    fingerprint: u64,
++    ids: Arc<HashSet<Arc<str>>>,
++}
++
++static ADULT_EPG_ID_CACHE: LazyLock<RwLock<HashMap<u16, AdultEpgIdCacheEntry>>> =
++    LazyLock::new(|| RwLock::new(HashMap::new()));
++
++#[inline]
++fn playlist_item_is_adult(group: &str, props: Option<&StreamProperties>) -> bool {
++    ProxyUserCredentials::is_adult_group(group) || ProxyUserCredentials::stream_props_marked_adult(props)
++}
++
++#[inline]
++fn insert_adult_epg_id(epg_channel_id: Option<&Arc<str>>, into: &mut HashSet<Arc<str>>) {
++    let Some(id) = epg_channel_id.filter(|id| !id.is_empty()) else {
++        return;
++    };
++    into.insert(fold_epg_id_arc(id));
++}
++
++fn collect_from_m3u_item(item: &M3uPlaylistItem, into: &mut HashSet<Arc<str>>) {
++    if !item.item_type.is_live() {
++        return;
++    }
++    if !playlist_item_is_adult(item.group.as_ref(), item.additional_properties.as_ref()) {
++        return;
++    }
++    insert_adult_epg_id(item.epg_channel_id.as_ref(), into);
++}
++
++fn collect_from_xtream_item(item: &XtreamPlaylistItem, into: &mut HashSet<Arc<str>>) {
++    if item.xtream_cluster != XtreamCluster::Live {
++        return;
++    }
++    if !playlist_item_is_adult(item.group.as_ref(), item.additional_properties.as_ref()) {
++        return;
++    }
++    insert_adult_epg_id(item.epg_channel_id.as_ref(), into);
++}
++
++fn path_fingerprint_component(path: &Path, hasher: &mut impl Hasher) {
++    path.hash(hasher);
++    match fs::metadata(path) {
++        Ok(meta) => {
++            meta.len().hash(hasher);
++            if let Ok(modified) = meta.modified() {
++                if let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH) {
++                    duration.as_secs().hash(hasher);
++                    duration.subsec_nanos().hash(hasher);
++                }
++            }
++        }
++        Err(_) => {
++            0u8.hash(hasher);
++        }
++    }
++}
++
++fn playlist_db_paths(config: &Config, target: &ConfigTarget) -> Vec<PathBuf> {
++    let mut paths = Vec::with_capacity(2);
++    if let Some(target_path) = get_target_storage_path(config, target.name.as_str()) {
++        let m3u_path = m3u_get_file_path_for_db(&target_path);
++        if m3u_path.is_file() {
++            paths.push(m3u_path);
++        }
++    }
++    if let Some(xtream_path) = xtream_get_storage_path(config, target.name.as_str()) {
++        let live_path = xtream_get_file_path(&xtream_path, XtreamCluster::Live);
++        if live_path.is_file() {
++            paths.push(live_path);
++        }
++    }
++    paths
++}
++
++fn playlist_fingerprint(config: &Config, target: &ConfigTarget) -> u64 {
++    let mut hasher = std::collections::hash_map::DefaultHasher::new();
++    target.id.hash(&mut hasher);
++    for path in playlist_db_paths(config, target) {
++        path_fingerprint_component(&path, &mut hasher);
++    }
++    hasher.finish()
++}
++
++fn scan_adult_epg_ids_from_disk(paths: Vec<PathBuf>) -> HashSet<Arc<str>> {
++    let mut ids = HashSet::new();
++    for path in paths {
++        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
++        if file_name.eq_ignore_ascii_case("live.db") {
++            let Ok(mut query) = BPlusTreeQuery::<u32, XtreamPlaylistItem>::try_new(&path) else {
++                continue;
++            };
++            for entry in query.iter() {
++                let Ok((_, item)) = entry else {
++                    continue;
++                };
++                collect_from_xtream_item(&item, &mut ids);
++            }
++            continue;
++        }
++        let Ok(mut query) = BPlusTreeQuery::<u32, M3uPlaylistItem>::try_new(&path) else {
++            continue;
++        };
++        for entry in query.iter() {
++            let Ok((_, item)) = entry else {
++                continue;
++            };
++            collect_from_m3u_item(&item, &mut ids);
++        }
++    }
++    ids
++}
++
++async fn collect_adult_epg_ids_from_memory(
++    playlists: &PlaylistStorageState,
++    target_name: &str,
++) -> Option<HashSet<Arc<str>>> {
++    // Try to avoid disk when the target playlist is already warm in RAM.
++    let guard = playlists.data.read().await;
++    let storage = guard.get(target_name)?;
++    if storage.m3u.is_none() && storage.xtream.is_none() {
++        return None;
++    }
++    let mut ids = HashSet::new();
++    if let Some(m3u) = storage.m3u.as_ref() {
++        for (_, item) in m3u {
++            collect_from_m3u_item(item, &mut ids);
++        }
++    }
++    if let Some(xtream) = storage.xtream.as_ref() {
++        for (_, item) in &xtream.live {
++            collect_from_xtream_item(item, &mut ids);
++        }
++    }
++    Some(ids)
++}
++
++/// Folded EPG ids that belong to adult live playlist items for this target.
++///
++/// Returns a shared cached set. Empty set means "nothing to hide by id".
++pub async fn adult_epg_id_blocklist(
++    app_config: &AppConfig,
++    playlists: &PlaylistStorageState,
++    target: &ConfigTarget,
++) -> Arc<HashSet<Arc<str>>> {
++    let config = app_config.config.load();
++    let fingerprint = playlist_fingerprint(&config, target);
++
++    if let Some(entry) = ADULT_EPG_ID_CACHE.read().get(&target.id) {
++        if entry.fingerprint == fingerprint {
++            return Arc::clone(&entry.ids);
++        }
++    }
++
++    let ids = if let Some(from_memory) = collect_adult_epg_ids_from_memory(playlists, target.name.as_str()).await {
++        from_memory
++    } else {
++        let paths = playlist_db_paths(&config, target);
++        match task::spawn_blocking(move || scan_adult_epg_ids_from_disk(paths)).await {
++            Ok(ids) => ids,
++            Err(err) => {
++                debug!("adult EPG id scan join failed for target {}: {err}", target.name);
++                HashSet::new()
++            }
++        }
++    };
++
++    debug!("adult EPG blocklist target={} ids={} fingerprint={fingerprint}", target.name, ids.len());
++    let ids = Arc::new(ids);
++    ADULT_EPG_ID_CACHE
++        .write()
++        .insert(target.id, AdultEpgIdCacheEntry { fingerprint, ids: Arc::clone(&ids) });
++    ids
++}
++
++#[inline]
++pub fn epg_channel_hidden_by_adult_blocklist<S: BuildHasher>(
++    blocklist: &HashSet<Arc<str>, S>,
++    channel_id: &str,
++) -> bool {
++    if blocklist.is_empty() {
++        return false;
++    }
++    with_folded_epg_id(channel_id, |folded| blocklist.contains(folded))
++}
++
++#[cfg(test)]
++#[allow(dead_code)]
++pub(crate) fn clear_adult_epg_id_cache_for_tests() { ADULT_EPG_ID_CACHE.write().clear(); }
++
++#[cfg(test)]
++mod tests {
++    use super::{
++        collect_from_m3u_item, collect_from_xtream_item, epg_channel_hidden_by_adult_blocklist,
++        insert_adult_epg_id, playlist_item_is_adult,
++    };
++    use shared::model::{
++        LiveStreamProperties, M3uPlaylistItem, PlaylistItemType, StreamProperties, VirtualId, XtreamCluster,
++        XtreamPlaylistItem,
++    };
++    use shared::utils::Internable;
++    use std::collections::HashSet;
++
++    fn blank_m3u_item() -> M3uPlaylistItem {
++        M3uPlaylistItem {
++            virtual_id: VirtualId::default(),
++            provider_id: "".intern(),
++            input_stream_id: "".intern(),
++            name: "".intern(),
++            chno: 0,
++            logo: "".intern(),
++            logo_small: "".intern(),
++            group: "".intern(),
++            title: "".intern(),
++            parent_code: "".intern(),
++            audio_track: "".intern(),
++            time_shift: "".intern(),
++            rec: "".intern(),
++            url: "".intern(),
++            epg_channel_id: None,
++            input_name: "".intern(),
++            item_type: PlaylistItemType::Live,
++            t_stream_url: "".intern(),
++            t_resource_url: None,
++            t_catchup_source: None,
++            t_catchup_mode: None,
++            source_ordinal: 0,
++            additional_properties: None,
++            upstream_user_agent: None,
++            input_url: "".intern(),
++        }
++    }
++
++    fn blank_xtream_item() -> XtreamPlaylistItem {
++        XtreamPlaylistItem {
++            virtual_id: VirtualId::default(),
++            provider_id: 0,
++            name: "".intern(),
++            logo: "".intern(),
++            logo_small: "".intern(),
++            group: "".intern(),
++            title: "".intern(),
++            parent_code: "".intern(),
++            rec: "".intern(),
++            url: "".intern(),
++            epg_channel_id: None,
++            xtream_cluster: XtreamCluster::Live,
++            additional_properties: None,
++            item_type: PlaylistItemType::Live,
++            category_id: 0,
++            input_name: "".intern(),
++            channel_no: 0,
++            source_ordinal: 0,
++            input_stream_id: "".intern(),
++            upstream_user_agent: None,
++            input_url: "".intern(),
++        }
++    }
++
++    #[test]
++    fn adult_group_live_item_contributes_folded_epg_id() {
++        let mut ids = HashSet::new();
++        let item = M3uPlaylistItem {
++            group: "18+ (Adult)".intern(),
++            item_type: PlaylistItemType::Live,
++            epg_channel_id: Some("Adult.Channel".intern()),
++            ..blank_m3u_item()
++        };
++        collect_from_m3u_item(&item, &mut ids);
++        assert!(ids.contains(&"adult.channel".intern()));
++    }
++
++    #[test]
++    fn non_adult_and_vod_items_are_ignored() {
++        let mut ids = HashSet::new();
++        collect_from_m3u_item(
++            &M3uPlaylistItem {
++                group: "News".intern(),
++                item_type: PlaylistItemType::Live,
++                epg_channel_id: Some("news.1".intern()),
++                ..blank_m3u_item()
++            },
++            &mut ids,
++        );
++        collect_from_m3u_item(
++            &M3uPlaylistItem {
++                group: "XXX".intern(),
++                item_type: PlaylistItemType::Video,
++                epg_channel_id: Some("vod.adult".intern()),
++                ..blank_m3u_item()
++            },
++            &mut ids,
++        );
++        assert!(ids.is_empty());
++    }
++
++    #[test]
++    fn xtream_is_adult_flag_marks_epg_id() {
++        let mut ids = HashSet::new();
++        collect_from_xtream_item(
++            &XtreamPlaylistItem {
++                group: "Movies".intern(),
++                xtream_cluster: XtreamCluster::Live,
++                epg_channel_id: Some("Flagged.Live".intern()),
++                additional_properties: Some(StreamProperties::Live(Box::new(LiveStreamProperties {
++                    is_adult: 1,
++                    ..LiveStreamProperties::default()
++                }))),
++                ..blank_xtream_item()
++            },
++            &mut ids,
++        );
++        assert!(playlist_item_is_adult(
++            "Movies",
++            Some(&StreamProperties::Live(Box::new(LiveStreamProperties {
++                is_adult: 1,
++                ..LiveStreamProperties::default()
++            })))
++        ));
++        assert!(ids.contains(&"flagged.live".intern()));
++    }
++
++    #[test]
++    fn blocklist_lookup_is_case_insensitive() {
++        let mut ids = HashSet::new();
++        insert_adult_epg_id(Some(&"Mix.Case".intern()), &mut ids);
++        assert!(epg_channel_hidden_by_adult_blocklist(&ids, "mix.case"));
++        assert!(epg_channel_hidden_by_adult_blocklist(&ids, "Mix.Case"));
++        assert!(!epg_channel_hidden_by_adult_blocklist(&ids, "other"));
++        assert!(!epg_channel_hidden_by_adult_blocklist(&HashSet::new(), "mix.case"));
++    }
++}
+diff --git a/backend/repository/src/api_user_recovery.rs b/backend/repository/src/api_user_recovery.rs
+index 63cda2d6..e6f69cc2 100644
+--- a/backend/repository/src/api_user_recovery.rs
++++ b/backend/repository/src/api_user_recovery.rs
+@@ -395,6 +395,8 @@ pub(crate) struct StoredApiUserV8 {
+     pub filter: Option<String>,
+     #[serde(with = "crate::user_repository::named_player_features")]
+     pub player_features: Option<shared::model::PlayerFeaturesDto>,
++    #[serde(default)]
++    pub hide_adult: bool,
+ }
+ 
+ impl StoredApiUserV8 {
+@@ -422,6 +424,7 @@ impl StoredApiUserV8 {
+             plan: v7.plan,
+             filter: v7.filter,
+             player_features: None,
++            hide_adult: false,
+         }
+     }
+ 
+@@ -436,10 +439,10 @@ impl StoredApiUserV8 {
+     pub(crate) fn from_v1(v1: &StoredApiUserV1) -> Self { Self::from_v7(StoredApiUserV7::from_v1(v1)) }
+ }
+ 
+-// The persisted credentials and the V8 layout carry the same 22 fields, so a
++// The persisted credentials and the V8 layout carry the same 23 fields, so a
+ // recovery snapshot converts without a `MessagePack` round trip.
+ impl From<&StoredProxyUserCredentials> for StoredApiUserV8 {
+-    /// Copies all 22 stored fields; both types share the V8 layout.
++    /// Copies all 23 stored fields; both types share the V8 layout.
+     fn from(stored: &StoredProxyUserCredentials) -> Self {
+         Self {
+             target: stored.target.clone(),
+@@ -464,6 +467,7 @@ impl From<&StoredProxyUserCredentials> for StoredApiUserV8 {
+             plan: stored.plan.clone(),
+             filter: stored.filter.clone(),
+             player_features: stored.player_features.clone(),
++            hide_adult: stored.hide_adult,
+         }
+     }
+ }
+@@ -506,7 +510,17 @@ pub(crate) fn classify_user_record(value: Value) -> io::Result<UserRecordDecode>
+             return decode_record(Value::Array(fields))
+                 .map(|user: StoredApiUserV7| UserRecordDecode::Complete(StoredApiUserV8::from_v7(user)))
+         }
+-        22 => return decode_record(Value::Array(fields)).map(UserRecordDecode::Complete),
++        22 => {
++            if matches!(fields.get(14), Some(Value::Bool(_))) {
++                let hide_adult = fields.remove(14);
++                fields.push(Value::Null);
++                fields.push(hide_adult);
++            } else {
++                fields.push(Value::Bool(false));
++            }
++            return decode_record(Value::Array(fields)).map(UserRecordDecode::Complete);
++        }
++        23 => return decode_record(Value::Array(fields)).map(UserRecordDecode::Complete),
+         _ => return Err(invalid("stored user record has an unsupported field count")),
+     }
+     let trailing = fields.split_off(18);
+@@ -590,6 +604,8 @@ pub(crate) struct ApiUserRecovery {
+     pub filter: Option<String>,
+     #[serde(default)]
+     pub player_features: Option<shared::model::PlayerFeaturesDto>,
++    #[serde(default)]
++    pub hide_adult: bool,
+ }
+ 
+ impl From<&StoredApiUserV8> for ApiUserRecovery {
+@@ -617,6 +633,7 @@ impl From<&StoredApiUserV8> for ApiUserRecovery {
+             plan: v8.plan.clone(),
+             filter: v8.filter.clone(),
+             player_features: v8.player_features.clone(),
++            hide_adult: v8.hide_adult,
+         }
+     }
+ }
+@@ -646,6 +663,7 @@ impl From<&ApiUserRecovery> for StoredApiUserV8 {
+             plan: recovery.plan.clone(),
+             filter: recovery.filter.clone(),
+             player_features: recovery.player_features.clone(),
++            hide_adult: recovery.hide_adult,
+         }
+     }
+ }
+@@ -675,6 +693,7 @@ impl From<&StoredApiUserV7> for ApiUserRecovery {
+             plan: v7.plan.clone(),
+             filter: v7.filter.clone(),
+             player_features: None,
++            hide_adult: false,
+         }
+     }
+ }
+@@ -704,6 +723,7 @@ impl From<&StoredProxyUserCredentials> for ApiUserRecovery {
+             plan: stored.plan.clone(),
+             filter: stored.filter.clone(),
+             player_features: stored.player_features.clone(),
++            hide_adult: stored.hide_adult,
+         }
+     }
+ }
+@@ -733,6 +753,7 @@ impl From<&ApiUserRecovery> for StoredProxyUserCredentials {
+             plan: recovery.plan.clone(),
+             filter: recovery.filter.clone(),
+             player_features: recovery.player_features.clone(),
++            hide_adult: recovery.hide_adult,
+         }
+     }
+ }
+@@ -1087,14 +1108,14 @@ mod tests {
+         let arr_15 = user_to_value_array(&v3_record);
+         let arr_17 = user_to_value_array(&v4_record);
+         let arr_21 = user_to_value_array(&v7_record);
+-        let arr_22 = user_to_value_array(&v8_record);
++        let arr_23 = user_to_value_array(&v8_record);
+ 
+         assert_eq!(arr_13.len(), 13);
+         assert_eq!(arr_14.len(), 14);
+         assert_eq!(arr_15.len(), 15);
+         assert_eq!(arr_17.len(), 17);
+         assert_eq!(arr_21.len(), 21);
+-        assert_eq!(arr_22.len(), 22);
++        assert_eq!(arr_23.len(), 23);
+ 
+         assert!(matches!(classify_user_record(Value::Array(arr_13)), Ok(UserRecordDecode::Complete(_))));
+         assert!(matches!(classify_user_record(Value::Array(arr_14)), Ok(UserRecordDecode::Complete(_))));
+@@ -1106,17 +1127,30 @@ mod tests {
+                 assert_eq!(user.plan.as_deref(), Some("gold"));
+                 assert_eq!(user.filter.as_deref(), Some("Group ~ \"DE.*\""));
+                 assert_eq!(user.player_features, None);
++                assert!(!user.hide_adult);
+             }
+             other => panic!("expected Complete for 21 fields, got {other:?}"),
+         }
+-        match classify_user_record(Value::Array(arr_22)) {
++        let arr_22_upstream = arr_23[..22].to_vec();
++        match classify_user_record(Value::Array(arr_22_upstream)) {
++            Ok(UserRecordDecode::Complete(user)) => {
++                assert_eq!(user.network_access, Some(network_dto.clone()));
++                assert_eq!(user.plan.as_deref(), Some("gold"));
++                assert_eq!(user.filter.as_deref(), Some("Group ~ \"DE.*\""));
++                assert_eq!(user.player_features, Some(features_dto.clone()));
++                assert!(!user.hide_adult);
++            }
++            other => panic!("expected Complete for 22 fields, got {other:?}"),
++        }
++        match classify_user_record(Value::Array(arr_23)) {
+             Ok(UserRecordDecode::Complete(user)) => {
+                 assert_eq!(user.network_access, Some(network_dto));
+                 assert_eq!(user.plan.as_deref(), Some("gold"));
+                 assert_eq!(user.filter.as_deref(), Some("Group ~ \"DE.*\""));
+                 assert_eq!(user.player_features, Some(features_dto));
++                assert!(!user.hide_adult);
+             }
+-            other => panic!("expected Complete for 22 fields, got {other:?}"),
++            other => panic!("expected Complete for 23 fields, got {other:?}"),
+         }
+     }
+ 
+diff --git a/backend/repository/src/guide_visibility.rs b/backend/repository/src/guide_visibility.rs
+index b3487fe7..327bb1b4 100644
+--- a/backend/repository/src/guide_visibility.rs
++++ b/backend/repository/src/guide_visibility.rs
+@@ -25,7 +25,9 @@ pub(crate) async fn collect_visible_epg_channel_ids(
+                         continue;
+                     };
+                     let pli = PlaylistItem::from(&item);
+-                    if user.allows_content(&pli) {
++                    if user.allows_content(&pli)
++                        && user.allows_playlist_item(item.group.as_ref(), item.additional_properties.as_ref())
++                    {
+                         visible.insert(epg_id.to_lowercase());
+                     }
+                 }
+@@ -41,7 +43,9 @@ pub(crate) async fn collect_visible_epg_channel_ids(
+                     continue;
+                 };
+                 let pli = PlaylistItem::from(&item);
+-                if user.allows_content(&pli) {
++                if user.allows_content(&pli)
++                    && user.allows_playlist_item(item.group.as_ref(), item.additional_properties.as_ref())
++                {
+                     visible.insert(epg_id.to_lowercase());
+                 }
+             }
+diff --git a/backend/repository/src/lib.rs b/backend/repository/src/lib.rs
+index f4edf1fc..515a66f6 100644
+--- a/backend/repository/src/lib.rs
++++ b/backend/repository/src/lib.rs
+@@ -1,6 +1,7 @@
+ mod error_macros;
+ mod storage;
+ mod target_id_mapping;
++mod adult_epg_ids;
+ #[cfg(test)]
+ pub(crate) mod test_config;
+ // A B+Tree-backed IPv4 lookup and a CLI dumper for the repository's databases.
+@@ -52,6 +53,7 @@ mod xtream_guide_movies;
+ mod xtream_playlist_iterator;
+ mod xtream_repository;
+ 
++pub use adult_epg_ids::*;
+ pub use alias_repository::*;
+ pub use db_cli::{run_database_command, DatabaseCommand};
+ pub use db_viewer::*;
+diff --git a/backend/repository/src/m3u_playlist_iterator.rs b/backend/repository/src/m3u_playlist_iterator.rs
+index ae2a6a75..d2953bfb 100644
+--- a/backend/repository/src/m3u_playlist_iterator.rs
++++ b/backend/repository/src/m3u_playlist_iterator.rs
+@@ -294,6 +294,7 @@ async fn rewrite_player_resources_for_output(item: &mut M3uPlaylistItem, ctx: &U
+ struct M3uItemPipeline {
+     filter: Option<UserBouquetFilter>,
+     user_filter: Option<Arc<shared::foundation::Filter>>,
++    hide_adult: bool,
+     output_clusters: ClusterFlags,
+     base_url: String,
+     username: String,
+@@ -330,6 +331,7 @@ impl M3uItemPipeline {
+         Ok(Self {
+             filter,
+             user_filter: user.t_filter.clone(),
++            hide_adult: user.hide_adult,
+             output_clusters: user.output_clusters,
+             base_url,
+             username: user.username.clone(),
+@@ -350,6 +352,13 @@ impl M3uItemPipeline {
+             return None;
+         }
+ 
++        if self.hide_adult
++            && (ProxyUserCredentials::is_adult_group(item.group.as_ref())
++                || ProxyUserCredentials::stream_props_marked_adult(item.additional_properties.as_ref()))
++        {
++            return None;
++        }
++
+         if self.filter.as_ref().is_some_and(|filter| !filter.allows(&item.group)) {
+             return None;
+         }
+diff --git a/backend/repository/src/startup_migration.rs b/backend/repository/src/startup_migration.rs
+index c4787bad..c42eed59 100644
+--- a/backend/repository/src/startup_migration.rs
++++ b/backend/repository/src/startup_migration.rs
+@@ -863,7 +863,7 @@ fn marker_file_name() -> String { format!("{MARKER_FILE_GUARD_PREFIX}{STORAGE_VE
+ //   V5              – 18 fields, added output_clusters
+ //   V6              – 19 fields, added network_access
+ //   V7              – 21 fields, added plan and filter
+-//   V8 (current)    – 22 fields, added player_features
++//   V8 (current)    – 23 fields, added player_features and hide_adult
+ //
+ // On first startup after an upgrade the file is still in an older format.
+ // `migrate_user_db_schema` detects this, converts every record in-place, and
+@@ -995,7 +995,7 @@ pub(crate) fn migrate_user_db_schema(db_path: &Path, merge_guard_path: &Path) ->
+     users.set_metadata(source.get_metadata().clone());
+     let mut schema_changed = false;
+     for (key, value) in &source {
+-        schema_changed |= value.as_array().is_none_or(|fields| fields.len() != 22);
++        schema_changed |= value.as_array().is_none_or(|fields| fields.len() != 23);
+         let user = decode_user_record(value.clone()).map_err(|error| {
+             io::Error::new(
+                 error.kind(),
+@@ -1898,6 +1898,7 @@ mod tests {
+                 plan: Some("basic".to_string()),
+                 filter: Some(r#"Group ~ "^DE.*""#.to_string()),
+                 player_features: None,
++                hide_adult: false,
+             },
+         );
+         let _ = v8_tree.store(&db_path)?;
+@@ -1999,6 +2000,7 @@ mod tests {
+             plan: Some("premium".to_string()),
+             filter: Some(r#"Group ~ "^DE.*""#.to_string()),
+             player_features: None,
++            hide_adult: false,
+         };
+         repository.commit(vec![("alice".to_string(), cred)])?;
+         drop(repository);
+@@ -2040,7 +2042,7 @@ mod tests {
+         for entry in query.iter() {
+             let (_, val) = entry?;
+             let arr = val.as_array().ok_or_else(|| io::Error::other("stored record is not an array"))?;
+-            assert_eq!(arr.len(), 22, "all records must have 22 fields");
++            assert_eq!(arr.len(), 23, "all records must have 23 fields");
+             count += 1;
+         }
+         assert_eq!(count, 1);
+diff --git a/backend/repository/src/user_repository.rs b/backend/repository/src/user_repository.rs
+index 3ab93533..40e39551 100644
+--- a/backend/repository/src/user_repository.rs
++++ b/backend/repository/src/user_repository.rs
+@@ -50,6 +50,8 @@ pub(crate) struct StoredProxyUserCredentials {
+     pub filter: Option<String>,
+     #[serde(default, with = "named_player_features")]
+     pub player_features: Option<shared::model::PlayerFeaturesDto>,
++    #[serde(default)]
++    pub hide_adult: bool,
+ }
+ 
+ /// Stores `player_features` as a keyed map instead of a positional `MessagePack` array.
+@@ -100,6 +102,7 @@ impl StoredProxyUserCredentials {
+             plan: proxy.plan.clone(),
+             filter: proxy.filter.clone(),
+             player_features: proxy.raw_player_features.clone(),
++            hide_adult: proxy.hide_adult,
+         }
+     }
+ 
+@@ -121,6 +124,7 @@ impl StoredProxyUserCredentials {
+             status: stored.status,
+             output_clusters: stored.output_clusters,
+             ui_enabled: stored.ui_enabled,
++            hide_adult: stored.hide_adult,
+             comment: stored.comment.clone(),
+             priority: stored.priority.unwrap_or(0),
+             soft_connections: raw_soft_connections,
+@@ -684,6 +688,7 @@ mod tests {
+             status: Some(status),
+             output_clusters: ClusterFlags::all(),
+             ui_enabled: true,
++            hide_adult: false,
+             comment: None,
+             priority: 0,
+             soft_connections: 0,
+diff --git a/backend/repository/src/xtream_playlist_iterator.rs b/backend/repository/src/xtream_playlist_iterator.rs
+index 2544a863..bce22e74 100644
+--- a/backend/repository/src/xtream_playlist_iterator.rs
++++ b/backend/repository/src/xtream_playlist_iterator.rs
+@@ -74,6 +74,7 @@ struct XtreamItemFilter {
+     bouquet_filter: Option<UserBouquetFilter>,
+     vod_sources: Option<VodCatalogueSources>,
+     user_filter: Option<Arc<shared::foundation::Filter>>,
++    hide_adult: bool,
+ }
+ 
+ impl XtreamItemFilter {
+@@ -101,6 +102,7 @@ impl XtreamItemFilter {
+             bouquet_filter,
+             vod_sources,
+             user_filter: user.t_filter.clone(),
++            hide_adult: user.hide_adult,
+         })
+     }
+ 
+@@ -109,6 +111,9 @@ impl XtreamItemFilter {
+             && self.vod_sources.as_ref().is_none_or(|sources| sources.owner_of(&item.input_name).is_some())
+             && self.category_id.is_none_or(|id| id == item.category_id)
+             && self.bouquet_filter.as_ref().is_none_or(|filter| filter.allows(&item.group))
++            && (!self.hide_adult
++                || (!ProxyUserCredentials::is_adult_group(item.group.as_ref())
++                    && !ProxyUserCredentials::stream_props_marked_adult(item.additional_properties.as_ref())))
+             // Apply the effective per-user content filter after reading the published item.
+             && self.user_filter.as_ref().is_none_or(|filter| {
+                 let pli = shared::model::PlaylistItem::from(item);
+@@ -713,6 +718,7 @@ mod tests {
+             bouquet_filter: None,
+             vod_sources: None,
+             user_filter: None,
++            hide_adult: false,
+         };
+         let with_filter = XtreamItemFilter {
+             cluster: XtreamCluster::Live,
+@@ -720,6 +726,7 @@ mod tests {
+             bouquet_filter: None,
+             vod_sources: None,
+             user_filter: Some(filter),
++            hide_adult: false,
+         };
+ 
+         // no filter: everything passes
+diff --git a/backend/session/src/active_user_manager/tests/support.rs b/backend/session/src/active_user_manager/tests/support.rs
+index efc0f57f..56be91e4 100644
+--- a/backend/session/src/active_user_manager/tests/support.rs
++++ b/backend/session/src/active_user_manager/tests/support.rs
+@@ -84,6 +84,7 @@ pub(in crate::active_user_manager::tests) fn test_user_credentials(
+         status: None,
+         output_clusters: shared::model::ClusterFlags::all(),
+         ui_enabled: true,
++        hide_adult: false,
+         comment: None,
+         priority: 0,
+         soft_connections,
+diff --git a/frontend/public/assets/i18n/ar.json b/frontend/public/assets/i18n/ar.json
+index 3727b7c2..72e45583 100644
+--- a/frontend/public/assets/i18n/ar.json
++++ b/frontend/public/assets/i18n/ar.json
+@@ -776,6 +776,7 @@
+       "STATUS": "الحالة النشطة أو المعطلة لبيانات اعتماد وكيل المستخدم.",
+       "TOKEN": "رمز API فريد يمكن استخدامه بدلاً من اسم المستخدم/كلمة المرور.",
+       "UI_ENABLED": "إذا كان صحيحًا، يمكن لهذا المستخدم تسجيل الدخول إلى محرر باقة WebUI المبسط (الافتراضي صحيح).",
++      "HIDE_ADULT": "عند التفعيل، تُخفى فئات وقنوات Adult / 18+ / XXX من قوائم وبث هذا المستخدم.",
+       "PLAYER_API_ENABLED": "يُفعّل أو يُعطّل الوصول إلى واجهة برمجة تطبيقات المشغل (/api/v1/me/*، وأدوات مشغل MCP) لهذا المستخدم. إذا تُرِك غير محدد، فإنه يُورَّث من الخطة أو يتبع وصول واجهة مستخدم الويب (ui_enabled).",
+       "PRIORITY": "أولوية الاتصال المخصصة لسياق وكيل المستخدم هذا. الافتراضي = 0، أدنى أولوية = 127، أعلى أولوية = -128.",
+       "USERNAME": "اسم تسجيل الدخول لهذا المستخدم لقوائم التشغيل والبث وواجهة Xtream وواجهة المشغل. يجب أن يكون فريدًا ولا يمكن تغييره بعد إنشاء المستخدم.",
+@@ -2264,6 +2265,7 @@
+     "USER_STATUS_TRIAL": "تجريبي",
+     "USER_UI": "واجهة المستخدم",
+     "USER_UI_ENABLED": "واجهة المستخدم مفعّلة",
++    "HIDE_ADULT": "إخفاء Adult",
+     "PLAYER_API_ENABLED": "واجهة برمجة تطبيقات المشغل مفعّلة",
+     "COMBINE_VIEWS_STATS_STREAMS": "دمج الإحصائيات والبث",
+     "USE_MEMORY_CACHE": "ذاكرة التخزين المؤقت",
+diff --git a/frontend/public/assets/i18n/en.json b/frontend/public/assets/i18n/en.json
+index e5be5e08..7180bc9c 100644
+--- a/frontend/public/assets/i18n/en.json
++++ b/frontend/public/assets/i18n/en.json
+@@ -784,6 +784,7 @@
+       "STATUS": "The active or disabled state of the user proxy credential.",
+       "TOKEN": "Unique API token that can be used instead of username/password.",
+       "UI_ENABLED": "If true, this user can log into the simplified WebUI bouquet editor (default true).",
++      "HIDE_ADULT": "When enabled, Adult / 18+ / XXX categories and channels are hidden from this user's playlists and streams.",
+       "PLAYER_API_ENABLED": "Enables or disables Player API access (/api/v1/me/*, MCP player tools) for this user. If unset, inherits from plan or follows Web UI access (ui_enabled).",
+       "PRIORITY": "Connection priority assigned to this user proxy context. Default = 0, lowest priority = 127, highest priority = -128.",
+       "USERNAME": "Login name of this user for playlists, streams, the Xtream API and the Player API. It must be unique and cannot be changed after the user is created.",
+@@ -2362,6 +2363,7 @@
+     "USER_STATUS_TRIAL": "Trial",
+     "USER_UI": "User UI",
+     "USER_UI_ENABLED": "User-UI Enabled",
++    "HIDE_ADULT": "Hide Adult",
+     "PLAYER_API_ENABLED": "Player-API Enabled",
+     "COMBINE_VIEWS_STATS_STREAMS": "Combine Stats & Streams",
+     "USE_MEMORY_CACHE": "Mem-Cache",
+diff --git a/frontend/public/assets/i18n/ru.json b/frontend/public/assets/i18n/ru.json
+index 92f7f3de..03be6568 100644
+--- a/frontend/public/assets/i18n/ru.json
++++ b/frontend/public/assets/i18n/ru.json
+@@ -776,6 +776,7 @@
+       "STATUS": "Активное или отключенное состояние учетных данных прокси пользователя.",
+       "TOKEN": "Уникальный токен API, который можно использовать вместо имени пользователя/пароля.",
+       "UI_ENABLED": "Если true, этот пользователь может войти в упрощенный редактор букетов WebUI (по умолчанию true).",
++      "HIDE_ADULT": "Если включено, категории и каналы Adult / 18+ / XXX скрываются из плейлистов и потоков этого пользователя.",
+       "PLAYER_API_ENABLED": "Включает или отключает доступ к Player API (/api/v1/me/*, инструменты плеера MCP) для этого пользователя. Если не задано, наследуется из тарифа или следует доступу к веб-интерфейсу (ui_enabled).",
+       "PRIORITY": "Приоритет соединения, назначенный этому контексту прокси пользователя. По умолчанию = 0, самый низкий приоритет = 127, самый высокий приоритет = -128.",
+       "USERNAME": "Имя для входа этого пользователя в плейлисты, потоки, Xtream API и Player API. Должно быть уникальным и не может быть изменено после создания пользователя.",
+@@ -2250,6 +2251,7 @@
+     "USER_STATUS_TRIAL": "Пробный",
+     "USER_UI": "Пользовательский UI",
+     "USER_UI_ENABLED": "User-UI включен",
++    "HIDE_ADULT": "Скрыть Adult",
+     "PLAYER_API_ENABLED": "Player-API включен",
+     "COMBINE_VIEWS_STATS_STREAMS": "Объединить статистику и потоки",
+     "USE_MEMORY_CACHE": "Mem-кэш",
+diff --git a/frontend/src/app/components/userlist/proxy_user_credentials_form.rs b/frontend/src/app/components/userlist/proxy_user_credentials_form.rs
+index 2ae9503b..a80745d1 100644
+--- a/frontend/src/app/components/userlist/proxy_user_credentials_form.rs
++++ b/frontend/src/app/components/userlist/proxy_user_credentials_form.rs
+@@ -292,6 +292,7 @@ generate_form_reducer!(
+         OutputClusters => output_clusters: Option<ClusterFlags>,
+         ExpDate => exp_date: Option<i64>,
+         UiEnabled => ui_enabled: bool,
++        HideAdult => hide_adult: bool,
+         EpgTimeshift => epg_timeshift: Option<String>,
+         EpgRequestTimeshift => epg_request_timeshift: Option<String>,
+         Comment => comment: Option<String>,
+@@ -452,6 +453,7 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
+                         user.status = Some(ProxyUserStatus::Active);
+                         user.output_clusters = None;
+                         user.ui_enabled = true;
++                        user.hide_adult = false;
+                         let now = Utc::now();
+                         user.created_at = Some(now.timestamp());
+                         let in_one_year = now + Duration::days(DEFAULT_EXPIRATION_DAYS);
+@@ -1123,6 +1125,7 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
+             { edit_field_list_option!(allowed_countries, translate.t("LABEL.ALLOWED_COUNTRIES"), "PROXY_USER_CREDENTIALS.NETWORK_ACCESS_COUNTRIES", translate.t("LABEL.ADD_COUNTRY"), create_country_tag) }
+             { edit_field_list_option!(allowed_networks, translate.t("LABEL.ALLOWED_NETWORKS"), "PROXY_USER_CREDENTIALS.NETWORK_ACCESS_NETWORKS", translate.t("LABEL.ADD_NETWORK"), create_network_tag) }
+             { edit_field_bool!(form_state,  translate.t("LABEL.USER_UI_ENABLED"), ui_enabled, UserFormAction::UiEnabled) }
++            { edit_field_bool!(form_state,  translate.t("LABEL.HIDE_ADULT"), hide_adult, UserFormAction::HideAdult) }
+             <div class="tp__proxy-user-credentials-form__section-divider">
+                 <h3>{ translate.t("LABEL.PLAYER_FEATURES") }</h3>
+                 <p>{ translate.t("LABEL.PLAYER_FEATURES_HINT") }</p>
+diff --git a/shared/src/model/config/api_user.rs b/shared/src/model/config/api_user.rs
+index b8fecbb9..7c1cd5a1 100644
+--- a/shared/src/model/config/api_user.rs
++++ b/shared/src/model/config/api_user.rs
+@@ -1,5 +1,7 @@
+ use crate::{
+-    defaults::{default_as_true, default_user_priority, is_cluster_optional, is_default_user_priority, is_true},
++    defaults::{
++        default_as_true, default_user_priority, is_cluster_optional, is_default_user_priority, is_false, is_true,
++    },
+     error::TuliproxError,
+     model::{ClusterFlags, NetworkAccessDto, ProxyType, ProxyUserStatus, XtreamCluster},
+     utils::{deserialize_timestamp, is_blank_optional_string},
+@@ -39,6 +41,9 @@ pub struct ProxyUserCredentialsDto {
+     pub output_clusters: Option<ClusterFlags>,
+     #[serde(default = "default_as_true", skip_serializing_if = "is_true")]
+     pub ui_enabled: bool,
++    /// When true, Adult / 18+ / XXX categories and channels are omitted from playlists.
++    #[serde(default, skip_serializing_if = "is_false")]
++    pub hide_adult: bool,
+     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
+     pub comment: Option<String>,
+     #[serde(default = "default_user_priority", skip_serializing_if = "is_default_user_priority")]
+@@ -164,6 +169,7 @@ impl Default for ProxyUserCredentialsDto {
+             status: None,
+             output_clusters: None,
+             ui_enabled: default_as_true(),
++            hide_adult: false,
+             comment: None,
+             priority: default_user_priority(),
+             soft_connections: 0,
+@@ -348,4 +354,31 @@ mod tests {
+             Some(crate::model::PlayerFeaturesDto { max_free_shared_joins: Some(0), ..Default::default() });
+         assert!(user.prepare().is_err());
+     }
++
++    #[test]
++    fn proxy_user_credentials_roundtrip_preserves_hide_adult() {
++        let user = ProxyUserCredentialsDto {
++            username: "alice".to_string(),
++            password: "secret".to_string(),
++            hide_adult: true,
++            ..ProxyUserCredentialsDto::default()
++        };
++
++        let serialized = serde_json::to_value(&user).expect("user should serialize");
++        let deserialized: ProxyUserCredentialsDto =
++            serde_json::from_value(serialized).expect("user should deserialize");
++
++        assert!(deserialized.hide_adult);
++    }
++
++    #[test]
++    fn proxy_user_credentials_default_hides_adult_false() {
++        let value = serde_json::json!({
++            "username": "alice",
++            "password": "secret"
++        });
++
++        let user: ProxyUserCredentialsDto = serde_json::from_value(value).expect("user should deserialize");
++        assert!(!user.hide_adult);
++    }
+ }
